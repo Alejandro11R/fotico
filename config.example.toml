@@ -1,0 +1,24 @@
+# Copy to ~/.config/fotico/config.toml and keep only what you change.
+# It is read on every screenshot: nothing to restart.
+
+folder = ""                  # empty: Screenshots, inside your pictures folder
+copy = true                  # also to the clipboard
+corner = "bottom-right"      # bottom-right, bottom-left, top-right, top-left
+seconds = 6                  # how long it stays; 0 stays until you close it
+size = 240
+margin = 20
+radius = 16
+animations = true
+buttons = ["edit", "copy", "phone", "delete", "close"]
+
+[commands]                   # empty: it looks for what you have installed
+open = []                    # clicking the picture (xdg-open)
+edit = []                    # satty, swappy or xdg-open. Yours: ["gimp"]
+phone = []                   # LocalSend. The file goes at the end, or where "{}" is
+
+[colors]
+from = ""                    # a JSON with your theme, such as "~/.cache/wal/colors.json"
+background = "#1f1c28"
+text = "#e8e6ef"
+danger = "#f38ba8"
+opacity = 0.92

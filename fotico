@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""fotico: takes a screenshot and leaves a small card in the corner, to drag it anywhere.
+
+  fotico area           pick an area
+  fotico screen         the screen you are on
+  fotico window         the active window (Hyprland and Sway)
+  fotico show FILE      only the card, for a picture you already have
+  fotico hide           take the card away, before another program takes a screenshot
+
+Settings (optional): ~/.config/fotico/config.toml"""
+import json, os, shutil, subprocess, sys, time, tomllib
+from pathlib import Path
+
+HOME = Path.home()
+CFG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "fotico/config.toml"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "fotico"
+CORNERS = ("bottom-right", "bottom-left", "top-right", "top-left")
+BUTTONS = ("edit", "copy", "phone", "delete", "close")
+DEFAULTS = {
+    "folder": "", "copy": True,
+    "corner": "bottom-right", "seconds": 6, "size": 240, "margin": 20, "radius": 16, "animations": True,
+    "buttons": ["edit", "copy", "phone", "delete", "close"],
+    "commands": {"open": [], "edit": [], "phone": []},
+    "colors": {"from": "", "background": "#1f1c28", "text": "#e8e6ef", "danger": "#f38ba8", "opacity": 0.92},
+}
+
+
+class Trouble(Exception): pass
+
+
+# ---------- settings ----------
+def is_color(x): return isinstance(x, str) and len(x) == 7 and x[0] == "#" and all(c in "0123456789abcdefABCDEF" for c in x[1:])
+
+
+def settings():
+    c = {k: dict(v) if isinstance(v, dict) else v for k, v in DEFAULTS.items()}
+    try: mine = tomllib.loads(CFG.read_text())
+    except FileNotFoundError: mine = {}
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e: raise Trouble(f"{CFG}: {e}")
+    def same(name, new, old):
+        number = isinstance(old, (int, float)) and not isinstance(old, bool)
+        ok = isinstance(new, (int, float)) and not isinstance(new, bool) and new >= 0 if number else type(new) is type(old)
+        if not ok: raise Trouble(f"{CFG}: {name} has the wrong kind of value")
+        if isinstance(old, list) and any(not isinstance(x, str) for x in new): raise Trouble(f"{CFG}: {name} must be a list of texts")
+    for k, v in mine.items():
+        if k not in c: raise Trouble(f"{CFG}: unknown setting: {k}")
+        same(k, v, c[k])
+        if isinstance(v, dict):
+            for a, b in v.items():
+                if a not in c[k]: raise Trouble(f"{CFG}: unknown setting: {k}.{a}")
+                same(f"{k}.{a}", b, c[k][a]); c[k][a] = b
+        else: c[k] = v
+    if c["corner"] not in CORNERS: raise Trouble(f"{CFG}: corner can be: {', '.join(CORNERS)}")
+    if bad := [b for b in c["buttons"] if b not in BUTTONS]: raise Trouble(f"{CFG}: unknown button: {bad[0]} (there are: {', '.join(BUTTONS)})")
+    if not 80 <= c["size"] <= 1000: raise Trouble(f"{CFG}: size goes from 80 to 1000")
+    if c["colors"]["opacity"] > 1: raise Trouble(f"{CFG}: colors.opacity goes from 0 to 1")
+    col = c["colors"]
+    if col["from"]:                              # a JSON with the colours of your theme; if it is missing, the ones above
+        try: j = json.loads(Path(col["from"]).expanduser().read_text())
+        except (OSError, ValueError): j = {}
+        if isinstance(j, dict):
+            j = {**j, **(j["special"] if isinstance(j.get("special"), dict) else {})}      # pywal
+            for k, names in (("background", ("background", "fondo2")), ("text", ("foreground", "text", "texto"))):
+                for n in names:
+                    if is_color(j.get(n)): col[k] = j[n]; break
+    for k in ("background", "text", "danger"):
+        if not is_color(col[k]): raise Trouble(f"{CFG}: colors.{k} must look like #1f1c28")
+    return c
+
+
+def has(p): return shutil.which(p) is not None
+
+
+def commands(c):
+    """What each button runs. The file goes where "{}" is, or at the end."""
+    mine = c["commands"]
+    edit = mine["edit"] or (["satty", "-f"] if has("satty") else ["swappy", "-f"] if has("swappy") else ["xdg-open"])
+    phone = mine["phone"]
+    if not phone and "phone" in c["buttons"]:
+        if app := next((p for p in ("localsend", "localsend_app") if has(p)), None): phone = [app]
+        elif has("flatpak") and quiet("flatpak", "info", "org.localsend.localsend_app"):
+            phone = ["flatpak", "run", "--file-forwarding", "org.localsend.localsend_app", "@@", "{}", "@@"]
+    return {"open": mine["open"] or ["xdg-open"], "edit": edit, "phone": phone,
+            "copy": ["sh", "-c", 'exec wl-copy --type "$(file -b --mime-type -- "$1" 2>/dev/null || echo image/png)" < "$1"', "_"] if has("wl-copy") else [],
+            "delete": ["sh", "-c", 'gio trash -- "$1" 2>/dev/null || rm -f -- "$1"', "_"]}
+
+
+# ---------- the desktop ----------
+def quiet(*a):
+    try: return subprocess.run(a, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired): return False
+
+
+def ask(*a):
+    try: return json.loads(subprocess.run(a, capture_output=True, text=True, timeout=5).stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired): return None
+
+
+def screen():
+    """The name of the screen you are on, or "" if this desktop does not say."""
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"): return next((m["name"] for m in ask("hyprctl", "monitors", "-j") or [] if m.get("focused")), "")
+    if os.environ.get("SWAYSOCK"): return next((m["name"] for m in ask("swaymsg", "-rt", "get_outputs") or [] if m.get("focused")), "")
+    if os.environ.get("NIRI_SOCKET"): return (ask("niri", "msg", "-j", "focused-output") or {}).get("name", "")
+    return ""
+
+
+def window():
+    """The active window, as grim wants it: "x,y WxH"."""
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        w = ask("hyprctl", "activewindow", "-j") or {}
+        if w.get("size"): return "{},{} {}x{}".format(*w["at"], *w["size"])
+    elif os.environ.get("SWAYSOCK"):
+        todo = [ask("swaymsg", "-rt", "get_tree") or {}]
+        while todo:
+            n = todo.pop(); r = n.get("rect", {})
+            if n.get("focused") and n.get("type") in ("con", "floating_con") and n.get("pid"): return f"{r['x']},{r['y']} {r['width']}x{r['height']}"
+            todo += n.get("nodes", []) + n.get("floating_nodes", [])
+    else: raise Trouble("window works on Hyprland and Sway. Use: fotico area")
+    raise Trouble("There is no active window.")
+
+
+# ---------- the card ----------
+def qml():
+    for d in (Path(__file__).resolve().parent, DATA):
+        if (d / "fotico.qml").is_file(): return str(d / "fotico.qml")
+    raise Trouble("fotico.qml is missing: install it again.")
+
+
+def call(*a): return quiet("qs", "-p", qml(), "ipc", "call", "fotico", *a)
+
+
+def show(path, c, where=None):
+    p = Path(path).absolute()
+    if not p.is_file() or not p.stat().st_size: raise Trouble(f"Cannot read {p}")
+    d = {k: c[k] for k in ("corner", "seconds", "size", "margin", "radius", "animations", "buttons", "colors")}
+    cmd = commands(c)
+    d.update(file=str(p), screen=screen() if where is None else where, commands=cmd, buttons=[b for b in c["buttons"] if b == "close" or cmd[b]])
+    d = json.dumps(d)
+    if call("put", d): return
+    time.sleep(0.2)                              # it may be closing: a new one opens
+    subprocess.Popen(["qs", "-p", qml()], env={**os.environ, "FOTICO": d}, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def folder(c):
+    if c["folder"]: return Path(c["folder"]).expanduser()
+    try: pics = subprocess.run(["xdg-user-dir", "PICTURES"], capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired): pics = ""
+    return (Path(pics) if pics and Path(pics) != HOME else HOME / "Pictures") / "Screenshots"
+
+
+def take(what, c):
+    need = [p for p in ("grim", "slurp", "qs") if not has(p) and (p != "slurp" or what == "area")]
+    if need: raise Trouble(f"Missing: {', '.join(need)}")
+    here = screen()
+    if what == "window": how = ["-g", window()]
+    elif what == "screen": how = ["-o", here] if here else []
+    if call("hide"): time.sleep(0.15)            # the previous card must not show up in this one
+    done = False
+    try:
+        if what == "area":
+            r = subprocess.run(["slurp"], capture_output=True, text=True)
+            if r.returncode or not r.stdout.strip(): return      # cancelled
+            how = ["-g", r.stdout.strip()]
+        d = folder(c); d.mkdir(parents=True, exist_ok=True)
+        base = time.strftime("%Y-%m-%d_%H-%M-%S"); f = d / f"{base}.png"; n = 2
+        while f.exists(): f = d / f"{base}_{n}.png"; n += 1
+        r = subprocess.run(["grim", *how, str(f)], capture_output=True, text=True)
+        if r.returncode: f.unlink(missing_ok=True); raise Trouble(f"grim: {r.stderr.strip()}")
+        if c["copy"] and has("wl-copy"):
+            with open(f, "rb") as h: subprocess.run(["wl-copy", "--type", "image/png"], stdin=h, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        show(f, c, here); done = True
+        print(f)
+    finally:
+        if not done: call("close")
+
+
+def main(a):
+    if a and a[0] in ("-h", "--help", "help"): return print(__doc__)
+    if a == ["hide"]: call("hide"); return time.sleep(0.15)
+    if len(a) == 1 and a[0] in ("area", "screen", "window"): return take(a[0], settings())
+    if len(a) == 2 and a[0] == "show":
+        if not has("qs"): raise Trouble("Missing: qs (Quickshell)")
+        return show(a[1], settings())
+    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    try: main(sys.argv[1:])
+    except Trouble as e:
+        if has("notify-send") and not sys.stderr.isatty(): quiet("notify-send", "-a", "fotico", "fotico", str(e))   # from a shortcut there is no terminal
+        sys.exit(str(e))
+    except KeyboardInterrupt: sys.exit(130)

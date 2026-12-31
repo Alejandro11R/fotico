@@ -1,0 +1,16 @@
+name: Tests
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    timeout-minutes: 15
+    steps:
+      - run: pacman -Syu --noconfirm --needed git python quickshell sway grim slurp wl-clipboard procps-ng ttf-dejavu gtk4 python-gobject
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: python -B -m unittest discover -s tests -v
+      - run: bash -n install.sh
+      - run: tests/card.sh
