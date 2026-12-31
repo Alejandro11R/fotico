@@ -3,7 +3,7 @@
 #   tests/card.sh [FOLDER]   also leaves pictures of the card there
 set -uo pipefail
 R="$(cd "$(dirname "$0")/.." && pwd)"; OUT="${1:-}"
-for c in sway qs grim setsid wl-copy python3; do command -v $c >/dev/null || { echo "missing: $c"; exit 1; }; done
+for c in sway qs grim setsid wl-copy python3 cmp; do command -v $c >/dev/null || { echo "missing: $c"; exit 1; }; done
 W="$(mktemp -d /tmp/fotico.XXXXXX)"; mkdir -p "$W/run" "$W/bin" "$W/home/.config/fotico"; chmod 700 "$W/run"
 printf 'xwayland disable\nswaybg_command -\noutput HEADLESS-1 resolution 1000x600\n' > "$W/sway.conf"
 for c in xdg-open satty localsend notify-send; do printf '#!/bin/sh\necho "%s $*" >> "%s/ran"\n' $c "$W" > "$W/bin/$c"; done
@@ -12,6 +12,7 @@ E=(env -i HOME="$W/home" XDG_RUNTIME_DIR="$W/run" PATH="$W/bin:/usr/bin:/bin" LA
 setsid env -i HOME="$W" XDG_RUNTIME_DIR="$W/run" PATH=/usr/bin:/bin WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 sway -c "$W/sway.conf" > "$W/sway.log" 2>&1 & S=$!
 trap '"${E[@]}" qs -p "$R/fotico.qml" ipc call fotico close >/dev/null 2>&1; kill -- -$S 2>/dev/null; rm -rf "${W:?}"' EXIT
 for _ in $(seq 50); do [[ -S "$W/run/wayland-1" ]] && break; sleep .2; done
+[[ -S "$W/run/wayland-1" ]] || { echo "sway did not start:"; tail -8 "$W/sway.log"; exit 1; }
 E+=(SWAYSOCK="$(ls "$W"/run/sway-ipc.* | head -1)")
 BAD=0; check() { if eval "$2"; then echo "  ok    $1"; else echo "  FAIL  $1"; BAD=1; fi; }
 F() { "${E[@]}" "$R/fotico" "$@"; }
